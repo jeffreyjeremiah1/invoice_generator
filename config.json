@@ -1,0 +1,10 @@
+{
+    "company_name": "Your Company Name",
+    "company_address": "123 Business Street",
+    "company_phone": "+1 234 567 890",
+    "company_email": "info@company.com",
+    "tax_rate": "0.10",
+    "payment_account_name": "Your Company Name",
+    "payment_account_number": "0000-0000-0000",
+    "payment_bank_details": "Bank Name, SWIFT/IBAN: XXXXXXXXX"
+}

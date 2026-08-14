@@ -2,8 +2,12 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.colors import HexColor
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from datetime import datetime
+from pathlib import Path
+import json
 import random
 
 # -----------------------------
@@ -32,13 +36,21 @@ FONT_BUTTON = (FONT_FAMILY, 10, "bold")
 
 items = []
 
-# Company Information
-COMPANY_NAME = "Your Company Name"
-COMPANY_ADDRESS = "123 Business Street"
-COMPANY_PHONE = "+1 234 567 890"
-COMPANY_EMAIL = "info@company.com"
+with open(Path(__file__).with_name("config.json")) as f:
+    config = json.load(f)
 
-TAX_RATE = Decimal("0.10")
+COMPANY_NAME = config["company_name"]
+COMPANY_ADDRESS = config["company_address"]
+COMPANY_PHONE = config["company_phone"]
+COMPANY_EMAIL = config["company_email"]
+
+TAX_RATE = Decimal(config["tax_rate"])
+
+PAYMENT_ACCOUNT_NAME = config["payment_account_name"]
+PAYMENT_ACCOUNT_NUMBER = config["payment_account_number"]
+PAYMENT_BANK_DETAILS = config["payment_bank_details"]
+
+LOGO_PATH = Path(__file__).with_name("logo.png")
 
 
 def cents(value):
@@ -140,99 +152,221 @@ def generate_invoice():
     pdf = canvas.Canvas(filename, pagesize=A4)
 
     width, height = A4
+    margin = 50
 
-    y = height - 50
+    dark = HexColor(COLOR_ACCENT)
+    primary = HexColor(COLOR_PRIMARY)
+    muted = HexColor(COLOR_TEXT_MUTED)
+    text = HexColor(COLOR_TEXT)
+    stripe = HexColor(COLOR_BORDER)
+    white = HexColor("#FFFFFF")
 
+    # -----------------------------
+    # Header band
+    # -----------------------------
+    band_height = 130
+    pdf.setFillColor(dark)
+    pdf.rect(0, height - band_height, width, band_height, fill=1, stroke=0)
+
+    logo_x = margin
+    if LOGO_PATH.exists():
+        logo_reader = ImageReader(str(LOGO_PATH))
+        logo_w_px, logo_h_px = logo_reader.getSize()
+        logo_h = 88
+        logo_w = logo_h * (logo_w_px / logo_h_px)
+        pdf.drawImage(
+            logo_reader,
+            logo_x,
+            height - band_height / 2 - logo_h / 2,
+            width=logo_w,
+            height=logo_h,
+            mask="auto",
+        )
+        text_x = logo_x + logo_w + 12
+    else:
+        text_x = logo_x
+
+    pdf.setFillColor(white)
+    pdf.setFont("Helvetica-Bold", 18)
+    pdf.drawString(text_x, height - 52, COMPANY_NAME)
+
+    pdf.setFont("Helvetica", 9)
+    pdf.setFillColor(HexColor("#CBD5E1"))
+    pdf.drawString(text_x, height - 70, COMPANY_ADDRESS)
+    pdf.drawString(text_x, height - 85, f"{COMPANY_PHONE}  |  {COMPANY_EMAIL}")
+
+    badge_w, badge_h = 150, 50
+    badge_bottom = height - band_height / 2 - badge_h / 2
+    pdf.setFillColor(primary)
+    pdf.rect(width - margin - badge_w, badge_bottom, badge_w, badge_h, fill=1, stroke=0)
+    pdf.setFillColor(white)
     pdf.setFont("Helvetica-Bold", 20)
-    pdf.drawString(50, y, COMPANY_NAME)
+    pdf.drawCentredString(width - margin - badge_w / 2, badge_bottom + badge_h / 2 - 7, "INVOICE")
 
-    y -= 20
+    # -----------------------------
+    # Bill to / invoice meta
+    # -----------------------------
+    y = height - band_height - 34
 
-    pdf.setFont("Helvetica", 10)
-    pdf.drawString(50, y, COMPANY_ADDRESS)
+    pdf.setFont("Helvetica-Bold", 8)
+    pdf.setFillColor(muted)
+    pdf.drawString(margin, y, "BILL TO")
 
-    y -= 15
-    pdf.drawString(50, y, COMPANY_PHONE)
-
-    y -= 15
-    pdf.drawString(50, y, COMPANY_EMAIL)
-
-    y -= 40
-
-    pdf.setFont("Helvetica-Bold", 14)
-    pdf.drawString(50, y, "INVOICE")
-
-    y -= 20
-
-    pdf.setFont("Helvetica", 10)
-
-    pdf.drawString(
-        50,
-        y,
-        f"Invoice #: {invoice_number}"
-    )
-
-    pdf.drawRightString(
-        550,
-        y,
-        datetime.now().strftime("%d/%m/%Y")
-    )
-
-    y -= 25
-
-    pdf.drawString(
-        50,
-        y,
-        f"Bill To: {customer}"
-    )
-
-    y -= 40
-
-    pdf.setFont("Helvetica-Bold", 10)
-
-    pdf.drawString(50, y, "Description")
-    pdf.drawString(250, y, "Qty")
-    pdf.drawString(330, y, "Price")
-    pdf.drawString(430, y, "Total")
+    pdf.setFont("Helvetica-Bold", 8)
+    pdf.drawRightString(width - margin, y, f"INVOICE #{invoice_number}")
 
     y -= 15
 
-    pdf.line(50, y, 550, y)
+    pdf.setFont("Helvetica-Bold", 12)
+    pdf.setFillColor(text)
+    pdf.drawString(margin, y, customer)
+
+    pdf.setFont("Helvetica", 9)
+    pdf.setFillColor(muted)
+    pdf.drawRightString(width - margin, y, f"Date: {datetime.now().strftime('%d/%m/%Y')}")
 
     y -= 20
+    pdf.setStrokeColor(stripe)
+    pdf.line(margin, y, width - margin, y)
 
-    pdf.setFont("Helvetica", 10)
+    # -----------------------------
+    # Line items table
+    # -----------------------------
+    col_desc, col_qty, col_price, col_total = margin, 300, 380, 470
+    row_height = 22
 
+    # Below this y, only the signature line and footer are allowed —
+    # any table row or the totals/payment block must page-break first.
+    content_bottom = 140
+
+    def draw_table_header(header_y):
+        pdf.setFillColor(dark)
+        pdf.rect(margin, header_y - 8, width - 2 * margin, row_height, fill=1, stroke=0)
+        pdf.setFont("Helvetica-Bold", 9)
+        pdf.setFillColor(white)
+        pdf.drawString(col_desc + 6, header_y, "DESCRIPTION")
+        pdf.drawString(col_qty, header_y, "QTY")
+        pdf.drawString(col_price, header_y, "PRICE")
+        pdf.drawString(col_total, header_y, "TOTAL")
+
+    def new_page(with_table_header):
+        pdf.showPage()
+        page_y = height - 60
+        pdf.setFont("Helvetica", 9)
+        pdf.setFillColor(muted)
+        pdf.drawString(margin, page_y, f"Invoice #{invoice_number} (continued)")
+        page_y -= 25
+        if with_table_header:
+            draw_table_header(page_y)
+            page_y -= row_height
+        return page_y
+
+    y -= 30
+    draw_table_header(y)
+    y -= row_height
+
+    pdf.setFont("Helvetica", 9)
     subtotal = Decimal("0")
 
-    for item in items:
+    for i, item in enumerate(items):
+        if y - row_height < content_bottom:
+            y = new_page(with_table_header=True)
+            pdf.setFont("Helvetica", 9)
 
-        pdf.drawString(50, y, item[0])
-        pdf.drawString(250, y, str(item[1]))
-        pdf.drawString(330, y, f"${item[2]:.2f}")
-        pdf.drawString(430, y, f"${item[3]:.2f}")
+        if i % 2 == 1:
+            pdf.setFillColor(stripe)
+            pdf.rect(margin, y - 6, width - 2 * margin, row_height, fill=1, stroke=0)
+
+        pdf.setFillColor(text)
+        pdf.drawString(col_desc + 6, y, item[0])
+        pdf.drawString(col_qty, y, str(item[1]))
+        pdf.drawString(col_price, y, f"${item[2]:.2f}")
+        pdf.drawString(col_total, y, f"${item[3]:.2f}")
 
         subtotal += item[3]
 
-        y -= 20
+        y -= row_height
 
     tax = cents(subtotal * TAX_RATE)
     total = subtotal + tax
 
-    y -= 20
+    y -= 14
 
-    pdf.line(300, y, 550, y)
+    # Payment info + totals need ~90pt; push to a fresh page if it won't fit.
+    if y - 90 < content_bottom:
+        y = new_page(with_table_header=False)
 
-    y -= 20
+    section_top = y
 
-    pdf.drawString(350, y, f"Subtotal: ${subtotal:.2f}")
+    # -----------------------------
+    # Payment info (left column)
+    # -----------------------------
+    py = section_top
 
-    y -= 20
-    pdf.drawString(350, y, f"Tax (10%): ${tax:.2f}")
+    pdf.setFont("Helvetica-Bold", 8)
+    pdf.setFillColor(muted)
+    pdf.drawString(margin, py, "PAYMENT INFO")
 
-    y -= 20
-    pdf.setFont("Helvetica-Bold", 12)
-    pdf.drawString(350, y, f"TOTAL: ${total:.2f}")
+    py -= 15
+    pdf.setFont("Helvetica", 9)
+    pdf.setFillColor(text)
+    pdf.drawString(margin, py, f"Acct Name: {PAYMENT_ACCOUNT_NAME}")
+
+    py -= 13
+    pdf.drawString(margin, py, f"Acct Number: {PAYMENT_ACCOUNT_NUMBER}")
+
+    py -= 13
+    pdf.setFillColor(muted)
+    pdf.drawString(margin, py, PAYMENT_BANK_DETAILS)
+
+    # -----------------------------
+    # Totals (right column)
+    # -----------------------------
+    totals_x_label = 380
+    totals_x_value = width - margin
+
+    ty = section_top
+
+    pdf.setFont("Helvetica", 9)
+    pdf.setFillColor(muted)
+    pdf.drawString(totals_x_label, ty, "Subtotal")
+    pdf.setFillColor(text)
+    pdf.drawRightString(totals_x_value, ty, f"${subtotal:.2f}")
+
+    ty -= 18
+    pdf.setFillColor(muted)
+    pdf.drawString(totals_x_label, ty, f"Tax ({TAX_RATE * 100:.0f}%)")
+    pdf.setFillColor(text)
+    pdf.drawRightString(totals_x_value, ty, f"${tax:.2f}")
+
+    ty -= 14
+    total_bar_h = 26
+    pdf.setFillColor(dark)
+    pdf.rect(totals_x_label - 10, ty - total_bar_h + 8, width - margin - totals_x_label + 10, total_bar_h, fill=1, stroke=0)
+
+    pdf.setFillColor(white)
+    pdf.setFont("Helvetica-Bold", 11)
+    pdf.drawString(totals_x_label, ty - 8, "TOTAL DUE")
+    pdf.drawRightString(totals_x_value, ty - 8, f"${total:.2f}")
+
+    # -----------------------------
+    # Signature
+    # -----------------------------
+    sig_line_y = 110
+    pdf.setStrokeColor(stripe)
+    pdf.line(width - margin - 160, sig_line_y, width - margin, sig_line_y)
+    pdf.setFont("Helvetica", 8)
+    pdf.setFillColor(muted)
+    pdf.drawRightString(width - margin, sig_line_y - 12, "Authorized Signature")
+
+    # -----------------------------
+    # Footer
+    # -----------------------------
+    pdf.setStrokeColor(stripe)
+    pdf.line(margin, 60, width - margin, 60)
+    pdf.setFont("Helvetica-Oblique", 9)
+    pdf.setFillColor(muted)
+    pdf.drawCentredString(width / 2, 44, "Thank you for your business!")
 
     pdf.save()
 
