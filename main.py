@@ -1,14 +1,16 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, font as tkfont
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.colors import HexColor
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
-from datetime import datetime
+from datetime import datetime, timedelta
+from collections import defaultdict
 from pathlib import Path
 import json
-import random
+import csv
+import platform
 
 # -----------------------------
 # Color palette / design tokens
@@ -22,7 +24,7 @@ COLOR_PRIMARY = "#2563EB"  # primary action blue
 COLOR_PRIMARY_HOVER = "#1D4ED8"
 COLOR_ACCENT = "#0F172A"  # header / total emphasis
 
-FONT_FAMILY = "Segoe UI"
+FONT_FAMILY = {"Windows": "Segoe UI", "Darwin": "Helvetica"}.get(platform.system(), "DejaVu Sans")
 FONT_BASE = (FONT_FAMILY, 10)
 FONT_LABEL = (FONT_FAMILY, 9, "bold")
 FONT_HEADER = (FONT_FAMILY, 16, "bold")
@@ -36,8 +38,24 @@ FONT_BUTTON = (FONT_FAMILY, 10, "bold")
 
 items = []
 
-with open(Path(__file__).with_name("config.json")) as f:
-    config = json.load(f)
+CONFIG_PATH = Path(__file__).with_name("config.json")
+REQUIRED_CONFIG_KEYS = (
+    "company_name", "company_address", "company_phone", "company_email",
+    "tax_rate", "payment_account_name", "payment_account_number", "payment_bank_details",
+)
+
+try:
+    with open(CONFIG_PATH) as f:
+        config = json.load(f)
+    missing = [key for key in REQUIRED_CONFIG_KEYS if key not in config]
+    if missing:
+        raise KeyError(", ".join(missing))
+except FileNotFoundError:
+    raise SystemExit(f"Missing {CONFIG_PATH.name} — copy it next to main.py before running the app.")
+except json.JSONDecodeError as e:
+    raise SystemExit(f"{CONFIG_PATH.name} is not valid JSON: {e}")
+except KeyError as e:
+    raise SystemExit(f"{CONFIG_PATH.name} is missing required key(s): {e}")
 
 COMPANY_NAME = config["company_name"]
 COMPANY_ADDRESS = config["company_address"]
@@ -51,35 +69,157 @@ PAYMENT_ACCOUNT_NUMBER = config["payment_account_number"]
 PAYMENT_BANK_DETAILS = config["payment_bank_details"]
 
 LOGO_PATH = Path(__file__).with_name("logo.png")
+INVOICES_PATH = Path(__file__).with_name("invoices.json")
 
 
 def cents(value):
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def add_item():
-    description = description_entry.get().strip()
+def compute_line_total(qty, price):
+    return cents(qty * price)
+
+
+def compute_totals(line_items, tax_rate):
+    subtotal = sum((item[3] for item in line_items), Decimal("0"))
+    tax = cents(subtotal * tax_rate)
+    total = subtotal + tax
+    return subtotal, tax, total
+
+
+def validate_line_item(description, qty_str, price_str):
+    """Returns (True, (description, qty, price)) or (False, error_message)."""
+    description = description.strip()
 
     try:
-        qty = Decimal(quantity_entry.get())
-        price = Decimal(price_entry.get())
+        qty = Decimal(qty_str)
+        price = Decimal(price_str)
     except InvalidOperation:
-        messagebox.showerror("Error", "Quantity and price must be numbers.")
-        return
+        return False, "Quantity and price must be numbers."
 
     if not description:
-        messagebox.showerror("Error", "Description is required.")
-        return
+        return False, "Description is required."
 
     if qty <= 0:
-        messagebox.showerror("Error", "Quantity must be greater than 0.")
-        return
+        return False, "Quantity must be greater than 0."
 
     if price < 0:
-        messagebox.showerror("Error", "Price cannot be negative.")
+        return False, "Price cannot be negative."
+
+    return True, (description, qty, price)
+
+
+def load_invoice_history():
+    if not INVOICES_PATH.exists():
+        return []
+    with open(INVOICES_PATH) as f:
+        return json.load(f)
+
+
+def save_invoice_history(history):
+    with open(INVOICES_PATH, "w") as f:
+        json.dump(history, f, indent=2)
+
+
+def next_invoice_number(history):
+    if not history:
+        return 1000
+    return max(record["number"] for record in history) + 1
+
+
+def default_due_date(invoice_date):
+    return invoice_date + timedelta(days=30)
+
+
+def parse_due_date(due_date_str, invoice_date):
+    """Returns (True, 'dd/mm/yyyy') or (False, error_message).
+
+    A blank input defaults to Net 30 from the invoice date.
+    """
+    due_date_str = due_date_str.strip()
+
+    if not due_date_str:
+        return True, default_due_date(invoice_date).strftime("%d/%m/%Y")
+
+    try:
+        datetime.strptime(due_date_str, "%d/%m/%Y")
+    except ValueError:
+        return False, "Due date must be in dd/mm/yyyy format."
+
+    return True, due_date_str
+
+
+def invoice_display_status(status, due_date_str, today):
+    """Derives Paid / Overdue / Unpaid — overdue is computed, never stored,
+    so it stays correct as time passes rather than going stale."""
+    if status == "paid":
+        return "Paid"
+
+    if due_date_str:
+        try:
+            due = datetime.strptime(due_date_str, "%d/%m/%Y").date()
+            if due < today:
+                return "Overdue"
+        except ValueError:
+            pass
+
+    return "Unpaid"
+
+
+def week_start_sunday(d):
+    """Sunday of the week containing date d (Sunday=0 .. Saturday=6 offset)."""
+    days_since_sunday = (d.weekday() + 1) % 7
+    return d - timedelta(days=days_since_sunday)
+
+
+def compute_weekly_report(history):
+    """Groups invoice history into Sunday-Saturday weeks, most recent first.
+
+    Each week's invoices are sorted chronologically (Sunday -> Saturday), with
+    a count/total summary for that week.
+    """
+    groups = defaultdict(list)
+
+    for record in history:
+        date_str, _, time_str = record["date"].partition(" ")
+        record_date = datetime.strptime(date_str, "%d/%m/%Y").date()
+        groups[week_start_sunday(record_date)].append({
+            "number": record["number"],
+            "day": record_date.strftime("%A"),
+            "date": record_date,
+            "time": time_str,
+            "customer": record["customer"],
+            "total": Decimal(record["total"]),
+            "status": record.get("status", "unpaid"),
+            "due_date": record.get("due_date", ""),
+        })
+
+    report = []
+    for week_start, invoices in groups.items():
+        invoices.sort(key=lambda inv: (inv["date"], inv["time"]))
+        report.append({
+            "week_start": week_start,
+            "week_end": week_start + timedelta(days=6),
+            "invoices": invoices,
+            "invoice_count": len(invoices),
+            "total": sum((inv["total"] for inv in invoices), Decimal("0")),
+        })
+
+    report.sort(key=lambda r: r["week_start"], reverse=True)
+    return report
+
+
+def add_item():
+    ok, result = validate_line_item(
+        description_entry.get(), quantity_entry.get(), price_entry.get()
+    )
+
+    if not ok:
+        messagebox.showerror("Error", result)
         return
 
-    total = cents(qty * price)
+    description, qty, price = result
+    total = compute_line_total(qty, price)
 
     items.append([description, qty, price, total])
 
@@ -117,9 +257,7 @@ def delete_selected_items():
 
 def update_total():
 
-    subtotal = sum((item[3] for item in items), Decimal("0"))
-    tax = cents(subtotal * TAX_RATE)
-    total = subtotal + tax
+    subtotal, tax, total = compute_totals(items, TAX_RATE)
 
     subtotal_var.set(f"${subtotal:.2f}")
     tax_var.set(f"${tax:.2f}")
@@ -138,7 +276,16 @@ def generate_invoice():
         messagebox.showwarning("Warning", "Enter customer name.")
         return
 
-    invoice_number = random.randint(10000, 99999)
+    now = datetime.now()
+
+    ok, due_date_result = parse_due_date(due_date_entry.get(), now.date())
+    if not ok:
+        messagebox.showerror("Error", due_date_result)
+        return
+    due_date = due_date_result
+
+    history = load_invoice_history()
+    invoice_number = next_invoice_number(history)
 
     filename = filedialog.asksaveasfilename(
         defaultextension=".pdf",
@@ -223,7 +370,10 @@ def generate_invoice():
 
     pdf.setFont("Helvetica", 9)
     pdf.setFillColor(muted)
-    pdf.drawRightString(width - margin, y, f"Date: {datetime.now().strftime('%d/%m/%Y')}")
+    pdf.drawRightString(width - margin, y, f"Date: {now.strftime('%d/%m/%Y')}")
+
+    y -= 13
+    pdf.drawRightString(width - margin, y, f"Due: {due_date}")
 
     y -= 20
     pdf.setStrokeColor(stripe)
@@ -238,6 +388,15 @@ def generate_invoice():
     # Below this y, only the signature line and footer are allowed —
     # any table row or the totals/payment block must page-break first.
     content_bottom = 140
+
+    desc_max_width = col_qty - col_desc - 12
+
+    def truncate_desc(value):
+        if pdf.stringWidth(value, "Helvetica", 9) <= desc_max_width:
+            return value
+        while value and pdf.stringWidth(value + "…", "Helvetica", 9) > desc_max_width:
+            value = value[:-1]
+        return value + "…"
 
     def draw_table_header(header_y):
         pdf.setFillColor(dark)
@@ -266,7 +425,7 @@ def generate_invoice():
     y -= row_height
 
     pdf.setFont("Helvetica", 9)
-    subtotal = Decimal("0")
+    subtotal, tax, total = compute_totals(items, TAX_RATE)
 
     for i, item in enumerate(items):
         if y - row_height < content_bottom:
@@ -278,17 +437,12 @@ def generate_invoice():
             pdf.rect(margin, y - 6, width - 2 * margin, row_height, fill=1, stroke=0)
 
         pdf.setFillColor(text)
-        pdf.drawString(col_desc + 6, y, item[0])
+        pdf.drawString(col_desc + 6, y, truncate_desc(item[0]))
         pdf.drawString(col_qty, y, str(item[1]))
         pdf.drawString(col_price, y, f"${item[2]:.2f}")
         pdf.drawString(col_total, y, f"${item[3]:.2f}")
 
-        subtotal += item[3]
-
         y -= row_height
-
-    tax = cents(subtotal * TAX_RATE)
-    total = subtotal + tax
 
     y -= 14
 
@@ -370,229 +524,537 @@ def generate_invoice():
 
     pdf.save()
 
+    history.append({
+        "number": invoice_number,
+        "customer": customer,
+        "date": now.strftime("%d/%m/%Y %H:%M"),
+        "due_date": due_date,
+        "status": "unpaid",
+        "subtotal": str(subtotal),
+        "tax": str(tax),
+        "total": str(total),
+        "filename": filename,
+    })
+    save_invoice_history(history)
+
     messagebox.showinfo(
         "Success",
-        f"Invoice saved as\n{filename}"
+        f"Invoice #{invoice_number} saved as\n{filename}"
     )
 
 
-# -----------------------------
-# GUI
-# -----------------------------
+def open_history_window():
+    history = sorted(load_invoice_history(), key=lambda r: r["number"], reverse=True)
+
+    win = tk.Toplevel(root)
+    win.title("Invoice history")
+    win.geometry("700x480")
+    win.configure(bg=COLOR_BG)
+
+    notebook = ttk.Notebook(win)
+    notebook.pack(fill="both", expand=True, padx=16, pady=16)
+
+    # -----------------------------
+    # Invoices tab
+    # -----------------------------
+    invoices_tab = tk.Frame(notebook, bg=COLOR_BG)
+    notebook.add(invoices_tab, text="Invoices")
+
+    columns = ("Number", "Date", "Time", "Customer", "Status", "Total")
+    history_tree = ttk.Treeview(invoices_tab, columns=columns, show="headings", style="History.Treeview")
+
+    widths = {"Number": 80, "Date": 100, "Time": 80, "Customer": 190, "Status": 90, "Total": 100}
+    for col in columns:
+        history_tree.heading(col, text=col, anchor="w")
+        history_tree.column(col, anchor="w", width=widths[col])
+
+    history_tree.tag_configure("odd_row", background="#F8FAFC")
+    history_tree.tag_configure("even_row", background=COLOR_SURFACE)
+    history_tree.tag_configure("paid", background="#DCFCE7", foreground="#166534")
+    history_tree.tag_configure("overdue", background="#FEE2E2", foreground="#991B1B")
+
+    def refresh_invoices_tree():
+        nonlocal history
+        history = sorted(load_invoice_history(), key=lambda r: r["number"], reverse=True)
+
+        for item in history_tree.get_children():
+            history_tree.delete(item)
+
+        today = datetime.now().date()
+
+        for i, record in enumerate(history):
+            date_str, _, time_str = record["date"].partition(" ")
+            status_label = invoice_display_status(
+                record.get("status", "unpaid"), record.get("due_date", ""), today
+            )
+            tag = {"Paid": "paid", "Overdue": "overdue"}.get(
+                status_label, "even_row" if i % 2 == 0 else "odd_row"
+            )
+            history_tree.insert(
+                "", "end", iid=str(record["number"]),
+                values=(
+                    f"#{record['number']}",
+                    date_str,
+                    time_str,
+                    record["customer"],
+                    status_label,
+                    f"${Decimal(record['total']):.2f}",
+                ),
+                tags=(tag,),
+            )
+
+    refresh_invoices_tree()
+    history_tree.pack(fill="both", expand=True, padx=8, pady=8)
+
+    if not history:
+        tk.Label(
+            invoices_tab, text="No invoices generated yet.",
+            bg=COLOR_BG, fg=COLOR_TEXT_MUTED, font=FONT_BASE,
+        ).pack(pady=8)
+
+    def toggle_paid_status():
+        selected = history_tree.selection()
+        if not selected:
+            messagebox.showwarning("Warning", "Select an invoice to update.")
+            return
+
+        current_history = load_invoice_history()
+        by_number = {str(r["number"]): r for r in current_history}
+
+        for iid in selected:
+            record = by_number.get(iid)
+            if record is None:
+                continue
+            record["status"] = "unpaid" if record.get("status", "unpaid") == "paid" else "paid"
+
+        save_invoice_history(current_history)
+        refresh_invoices_tree()
+        refresh_report_tree()
+
+    def download_invoices():
+        if not history:
+            messagebox.showwarning("Warning", "No invoice history to download.")
+            return
+
+        csv_path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile="invoice_history.csv",
+            filetypes=[("CSV files", "*.csv")],
+        )
+
+        if not csv_path:
+            return
+
+        today = datetime.now().date()
+
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Number", "Date", "Time", "Customer", "Due date", "Status", "Total"])
+            for record in history:
+                date_str, _, time_str = record["date"].partition(" ")
+                status_label = invoice_display_status(
+                    record.get("status", "unpaid"), record.get("due_date", ""), today
+                )
+                writer.writerow([
+                    record["number"], date_str, time_str, record["customer"],
+                    record.get("due_date", ""), status_label,
+                    f"{Decimal(record['total']):.2f}",
+                ])
+
+        messagebox.showinfo("Success", f"Invoice history saved as\n{csv_path}")
+
+    invoices_toolbar = tk.Frame(invoices_tab, bg=COLOR_BG)
+    invoices_toolbar.pack(fill="x", pady=(0, 8))
+
+    toggle_paid_btn = rounded_button(invoices_toolbar, "Toggle paid status", toggle_paid_status, padx=16, pady=8)
+    toggle_paid_btn.pack(side="left")
+
+    invoices_download_btn = rounded_button(invoices_toolbar, "Download CSV", download_invoices, padx=16, pady=8)
+    invoices_download_btn.pack(side="left", padx=(8, 0))
+
+    # -----------------------------
+    # Weekly report tab
+    # -----------------------------
+    report_tab = tk.Frame(notebook, bg=COLOR_BG)
+    notebook.add(report_tab, text="Weekly report")
+
+    report = compute_weekly_report(history)
+
+    report_columns = ("Day", "Date", "Time", "Customer", "Status", "Total")
+    report_tree = ttk.Treeview(report_tab, columns=report_columns, show="headings")
+
+    widths = {"Day": 90, "Date": 100, "Time": 70, "Customer": 170, "Status": 90, "Total": 100}
+    for col in report_columns:
+        report_tree.heading(col, text=col, anchor="w")
+        report_tree.column(col, anchor="w", width=widths[col])
+
+    report_tree.tag_configure(
+        "week_header", background=COLOR_ACCENT, foreground="#FFFFFF", font=FONT_LABEL,
+    )
+    report_tree.tag_configure(
+        "summary", background="#DBEAFE", foreground=COLOR_ACCENT, font=FONT_LABEL,
+    )
+    report_tree.tag_configure("paid", background="#DCFCE7", foreground="#166534")
+    report_tree.tag_configure("overdue", background="#FEE2E2", foreground="#991B1B")
+
+    def refresh_report_tree():
+        nonlocal report
+        report = compute_weekly_report(history)
+
+        for item in report_tree.get_children():
+            report_tree.delete(item)
+
+        today = datetime.now().date()
+
+        for row in report:
+            week_label = f"Week of {row['week_start'].strftime('%d %b')} – {row['week_end'].strftime('%d %b %Y')} (Sun–Sat)"
+            report_tree.insert(
+                "", "end",
+                values=(week_label, "", "", "", "", ""),
+                tags=("week_header",),
+            )
+
+            for inv in row["invoices"]:
+                status_label = invoice_display_status(inv["status"], inv["due_date"], today)
+                row_tag = {"Paid": "paid", "Overdue": "overdue"}.get(status_label)
+                report_tree.insert(
+                    "", "end",
+                    values=(
+                        inv["day"],
+                        inv["date"].strftime("%d/%m/%Y"),
+                        inv["time"],
+                        inv["customer"],
+                        status_label,
+                        f"${inv['total']:.2f}",
+                    ),
+                    tags=(row_tag,) if row_tag else (),
+                )
+
+            report_tree.insert(
+                "", "end",
+                values=("Week Total", "", "", "", f"{row['invoice_count']} invoice(s)", f"${row['total']:.2f}"),
+                tags=("summary",),
+            )
+
+    refresh_report_tree()
+    report_tree.pack(fill="both", expand=True, padx=8, pady=8)
+
+    if not report:
+        tk.Label(
+            report_tab, text="No invoices generated yet.",
+            bg=COLOR_BG, fg=COLOR_TEXT_MUTED, font=FONT_BASE,
+        ).pack(pady=8)
+
+    def download_report():
+        if not report:
+            messagebox.showwarning("Warning", "No invoice history to report.")
+            return
+
+        csv_path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile="weekly_report.csv",
+            filetypes=[("CSV files", "*.csv")],
+        )
+
+        if not csv_path:
+            return
+
+        today = datetime.now().date()
+
+        with open(csv_path, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Day", "Date", "Time", "Customer", "Status", "Total"])
+            for row in report:
+                writer.writerow([
+                    f"Week of {row['week_start'].strftime('%d/%m/%Y')} - {row['week_end'].strftime('%d/%m/%Y')} (Sun-Sat)",
+                    "", "", "", "", "",
+                ])
+                for inv in row["invoices"]:
+                    status_label = invoice_display_status(inv["status"], inv["due_date"], today)
+                    writer.writerow([
+                        inv["day"],
+                        inv["date"].strftime("%d/%m/%Y"),
+                        inv["time"],
+                        inv["customer"],
+                        status_label,
+                        f"{inv['total']:.2f}",
+                    ])
+                writer.writerow(["Week Total", "", "", "", f"{row['invoice_count']} invoice(s)", f"{row['total']:.2f}"])
+                writer.writerow([])
+
+        messagebox.showinfo("Success", f"Weekly report saved as\n{csv_path}")
+
+    download_btn = rounded_button(report_tab, "Download CSV", download_report, padx=16, pady=8)
+    download_btn.pack(pady=(0, 8))
 
 
-root = tk.Tk()
-root.title("Invoice Generator")
-root.geometry("960x680")
-root.configure(bg=COLOR_BG)
-root.minsize(820, 600)
-
-# ttk theme setup — 'clam' allows full color customization
-style = ttk.Style(root)
-style.theme_use("clam")
-
-style.configure(
-    "Treeview",
-    background=COLOR_SURFACE,
-    fieldbackground=COLOR_SURFACE,
-    foreground=COLOR_TEXT,
-    rowheight=30,
-    font=FONT_BASE,
-    borderwidth=0,
-)
-style.configure(
-    "Treeview.Heading",
-    background="#F1F5F9",
-    foreground=COLOR_TEXT_MUTED,
-    font=(FONT_FAMILY, 9, "bold"),
-    relief="flat",
-    padding=(8, 8),
-)
-style.map("Treeview.Heading", background=[("active", "#F1F5F9")])
-style.map(
-    "Treeview",
-    background=[("selected", "#DBEAFE")],
-    foreground=[("selected", COLOR_ACCENT)],
-)
-
-# -----------------------------
-# Header bar
-# -----------------------------
-header = tk.Frame(root, bg=COLOR_ACCENT, height=64)
-header.pack(fill="x", side="top")
-header.pack_propagate(False)
-
-tk.Label(
-    header,
-    text="Invoice Generator",
-    bg=COLOR_ACCENT,
-    fg="#F8FAFC",
-    font=FONT_HEADER,
-).pack(side="left", padx=24)
-
-# -----------------------------
-# Content container
-# -----------------------------
-content = tk.Frame(root, bg=COLOR_BG)
-content.pack(fill="both", expand=True, padx=24, pady=20)
+if __name__ == "__main__":
+    # -----------------------------
+    # GUI
+    # -----------------------------
 
 
-def card(parent, **pack_kwargs):
-    """Returns a white rounded-look card frame with padding."""
-    outer = tk.Frame(parent, bg=COLOR_BORDER)
-    outer.pack(**pack_kwargs)
-    inner = tk.Frame(outer, bg=COLOR_SURFACE, padx=20, pady=16)
-    inner.pack(fill="both", expand=True, padx=1, pady=1)
-    return inner
+    root = tk.Tk()
+    root.title("Invoice Generator")
+    root.geometry("960x680")
+    root.configure(bg=COLOR_BG)
+    root.minsize(820, 600)
+
+    # ttk theme setup — 'clam' allows full color customization
+    style = ttk.Style(root)
+    style.theme_use("clam")
+
+    style.configure(
+        "Treeview",
+        background=COLOR_SURFACE,
+        fieldbackground=COLOR_SURFACE,
+        foreground=COLOR_TEXT,
+        rowheight=30,
+        font=FONT_BASE,
+        borderwidth=0,
+    )
+    style.configure(
+        "Treeview.Heading",
+        background="#F1F5F9",
+        foreground=COLOR_TEXT_MUTED,
+        font=(FONT_FAMILY, 9, "bold"),
+        relief="flat",
+        padding=(8, 8),
+    )
+    style.map("Treeview.Heading", background=[("active", "#F1F5F9")])
+    style.map(
+        "Treeview",
+        background=[("selected", "#DBEAFE")],
+        foreground=[("selected", COLOR_ACCENT)],
+    )
+
+    # Darker heading variant for the invoice history table
+    style.configure(
+        "History.Treeview.Heading",
+        background=COLOR_ACCENT,
+        foreground="#FFFFFF",
+        font=(FONT_FAMILY, 9, "bold"),
+        relief="flat",
+        padding=(8, 8),
+    )
+    style.map("History.Treeview.Heading", background=[("active", COLOR_ACCENT)])
+
+    # -----------------------------
+    # Header bar
+    # -----------------------------
+    header = tk.Frame(root, bg=COLOR_ACCENT, height=64)
+    header.pack(fill="x", side="top")
+    header.pack_propagate(False)
+
+    tk.Label(
+        header,
+        text="Invoice Generator",
+        bg=COLOR_ACCENT,
+        fg="#F8FAFC",
+        font=FONT_HEADER,
+    ).pack(side="left", padx=24)
+
+    # -----------------------------
+    # Content container
+    # -----------------------------
+    content = tk.Frame(root, bg=COLOR_BG)
+    content.pack(fill="both", expand=True, padx=24, pady=20)
 
 
-# -----------------------------
-# Customer card
-# -----------------------------
-customer_card = card(content, fill="x", pady=(0, 16))
-
-tk.Label(
-    customer_card, text="Customer name", bg=COLOR_SURFACE,
-    fg=COLOR_TEXT_MUTED, font=FONT_LABEL, anchor="w",
-).pack(fill="x")
-
-customer_entry = tk.Entry(
-    customer_card, width=50, font=FONT_BASE, relief="flat",
-    bg="#F8FAFC", fg=COLOR_TEXT, highlightthickness=1,
-    highlightbackground=COLOR_BORDER, highlightcolor=COLOR_PRIMARY,
-    insertbackground=COLOR_TEXT,
-)
-customer_entry.pack(fill="x", ipady=6, pady=(6, 0))
-
-# -----------------------------
-# Line item entry card
-# -----------------------------
-item_card = card(content, fill="x", pady=(0, 16))
-
-tk.Label(
-    item_card, text="Add line item", bg=COLOR_SURFACE,
-    fg=COLOR_TEXT_MUTED, font=FONT_LABEL, anchor="w",
-).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
+    def card(parent, **pack_kwargs):
+        """Returns a white rounded-look card frame with padding."""
+        outer = tk.Frame(parent, bg=COLOR_BORDER)
+        outer.pack(**pack_kwargs)
+        inner = tk.Frame(outer, bg=COLOR_SURFACE, padx=20, pady=16)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        return inner
 
 
-def styled_entry(parent, width):
-    return tk.Entry(
-        parent, width=width, font=FONT_BASE, relief="flat",
+    def rounded_rect_points(x1, y1, x2, y2, r):
+        return [
+            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+        ]
+
+
+    def rounded_button(parent, text, command, padx=16, pady=8, font=FONT_BUTTON, radius=10):
+        """A blue, white-text, rounded-corner button with a soft drop-shadow."""
+        metrics = tkfont.Font(font=font)
+        text_w = metrics.measure(text)
+        text_h = metrics.metrics("linespace")
+
+        w = text_w + 2 * padx
+        h = text_h + 2 * pady
+        shadow_offset = 3
+
+        parent_bg = parent.cget("bg")
+        cv = tk.Canvas(
+            parent, width=w + shadow_offset, height=h + shadow_offset,
+            bg=parent_bg, highlightthickness=0, cursor="hand2",
+        )
+
+        cv.create_polygon(
+            rounded_rect_points(shadow_offset, shadow_offset, w + shadow_offset, h + shadow_offset, radius),
+            smooth=True, fill="#94A3B8", outline="#94A3B8",
+        )
+        rect_id = cv.create_polygon(
+            rounded_rect_points(0, 0, w, h, radius),
+            smooth=True, fill=COLOR_PRIMARY, outline=COLOR_PRIMARY,
+        )
+        cv.create_text(w / 2, h / 2, text=text, fill="#FFFFFF", font=font)
+
+        cv.bind("<Button-1>", lambda e: command())
+        cv.bind("<Enter>", lambda e: cv.itemconfig(rect_id, fill=COLOR_PRIMARY_HOVER, outline=COLOR_PRIMARY_HOVER))
+        cv.bind("<Leave>", lambda e: cv.itemconfig(rect_id, fill=COLOR_PRIMARY, outline=COLOR_PRIMARY))
+
+        return cv
+
+
+    # -----------------------------
+    # Customer card
+    # -----------------------------
+    customer_card = card(content, fill="x", pady=(0, 16))
+
+    tk.Label(
+        customer_card, text="Customer name", bg=COLOR_SURFACE,
+        fg=COLOR_TEXT_MUTED, font=FONT_LABEL, anchor="w",
+    ).grid(row=0, column=0, sticky="w")
+
+    tk.Label(
+        customer_card, text="Due date (dd/mm/yyyy, optional — defaults to Net 30)",
+        bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED, font=FONT_LABEL, anchor="w",
+    ).grid(row=0, column=1, sticky="w", padx=(12, 0))
+
+    customer_entry = tk.Entry(
+        customer_card, font=FONT_BASE, relief="flat",
         bg="#F8FAFC", fg=COLOR_TEXT, highlightthickness=1,
         highlightbackground=COLOR_BORDER, highlightcolor=COLOR_PRIMARY,
         insertbackground=COLOR_TEXT,
     )
+    customer_entry.grid(row=1, column=0, ipady=6, pady=(6, 0), sticky="ew")
 
+    due_date_entry = tk.Entry(
+        customer_card, font=FONT_BASE, relief="flat",
+        bg="#F8FAFC", fg=COLOR_TEXT, highlightthickness=1,
+        highlightbackground=COLOR_BORDER, highlightcolor=COLOR_PRIMARY,
+        insertbackground=COLOR_TEXT,
+    )
+    due_date_entry.grid(row=1, column=1, ipady=6, pady=(6, 0), padx=(12, 0), sticky="ew")
 
-tk.Label(item_card, text="Description", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
-         font=(FONT_FAMILY, 8)).grid(row=1, column=0, sticky="w")
-tk.Label(item_card, text="Qty", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
-         font=(FONT_FAMILY, 8)).grid(row=1, column=1, sticky="w", padx=(12, 0))
-tk.Label(item_card, text="Unit price", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
-         font=(FONT_FAMILY, 8)).grid(row=1, column=2, sticky="w", padx=(12, 0))
+    customer_card.grid_columnconfigure(0, weight=3)
+    customer_card.grid_columnconfigure(1, weight=2)
 
-description_entry = styled_entry(item_card, 38)
-description_entry.grid(row=2, column=0, ipady=5, sticky="ew")
+    # -----------------------------
+    # Line item entry card
+    # -----------------------------
+    item_card = card(content, fill="x", pady=(0, 16))
 
-quantity_entry = styled_entry(item_card, 8)
-quantity_entry.grid(row=2, column=1, ipady=5, padx=(12, 0))
-
-price_entry = styled_entry(item_card, 12)
-price_entry.grid(row=2, column=2, ipady=5, padx=(12, 0))
-
-
-def on_enter(e):
-    add_btn.config(bg=COLOR_PRIMARY_HOVER)
-
-
-def on_leave(e):
-    add_btn.config(bg=COLOR_PRIMARY)
-
-
-add_btn = tk.Button(
-    item_card, text="+ Add item", command=add_item,
-    bg=COLOR_PRIMARY, fg="#FFFFFF", font=FONT_BUTTON,
-    activebackground=COLOR_PRIMARY_HOVER, activeforeground="#FFFFFF",
-    relief="flat", bd=0, padx=16, pady=7, cursor="hand2",
-)
-add_btn.grid(row=2, column=3, padx=(12, 0))
-add_btn.bind("<Enter>", on_enter)
-add_btn.bind("<Leave>", on_leave)
-
-item_card.grid_columnconfigure(0, weight=1)
-
-# -----------------------------
-# Items table card
-# -----------------------------
-table_card = card(content, fill="both", expand=True, pady=(0, 16))
-
-table_toolbar = tk.Frame(table_card, bg=COLOR_SURFACE)
-table_toolbar.pack(fill="x", pady=(0, 8))
-
-delete_btn = tk.Button(
-    table_toolbar, text="Delete selected", command=delete_selected_items,
-    bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED, font=FONT_LABEL,
-    activebackground=COLOR_SURFACE, activeforeground=COLOR_TEXT,
-    relief="flat", bd=0, cursor="hand2",
-)
-delete_btn.pack(side="right")
-
-columns = ("Description", "Qty", "Price", "Total")
-tree = ttk.Treeview(table_card, columns=columns, show="headings", height=10)
-
-for col in columns:
-    tree.heading(col, text=col)
-    anchor = "w" if col == "Description" else "center"
-    tree.column(col, anchor=anchor, width=140 if col == "Description" else 100)
-
-tree.pack(fill="both", expand=True)
-tree.bind("<Delete>", lambda e: delete_selected_items())
-
-# -----------------------------
-# Totals card
-# -----------------------------
-totals_card = card(content, fill="x")
-totals_inner = tk.Frame(totals_card, bg=COLOR_SURFACE)
-totals_inner.pack(anchor="e")
-
-subtotal_var = tk.StringVar(value="$0.00")
-tax_var = tk.StringVar(value="$0.00")
-total_var = tk.StringVar(value="$0.00")
-
-
-def totals_row(label_text, var, row, emphasize=False):
     tk.Label(
-        totals_inner, text=label_text, bg=COLOR_SURFACE,
-        fg=COLOR_TEXT_MUTED if not emphasize else COLOR_TEXT,
-        font=FONT_TOTAL if emphasize else FONT_BASE,
-    ).grid(row=row, column=0, sticky="e", padx=(0, 24), pady=4)
-    tk.Label(
-        totals_inner, textvariable=var, bg=COLOR_SURFACE,
-        fg=COLOR_PRIMARY if emphasize else COLOR_TEXT,
-        font=FONT_TOTAL if emphasize else FONT_BASE,
-        width=10, anchor="e",
-    ).grid(row=row, column=1, sticky="e", pady=4)
+        item_card, text="Add line item", bg=COLOR_SURFACE,
+        fg=COLOR_TEXT_MUTED, font=FONT_LABEL, anchor="w",
+    ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 8))
 
 
-totals_row("Subtotal", subtotal_var, 0)
-totals_row("Tax", tax_var, 1)
-tk.Frame(totals_inner, bg=COLOR_BORDER, height=1).grid(
-    row=2, column=0, columnspan=2, sticky="ew", pady=8
-)
-totals_row("Grand total", total_var, 3, emphasize=True)
+    def styled_entry(parent, width):
+        return tk.Entry(
+            parent, width=width, font=FONT_BASE, relief="flat",
+            bg="#F8FAFC", fg=COLOR_TEXT, highlightthickness=1,
+            highlightbackground=COLOR_BORDER, highlightcolor=COLOR_PRIMARY,
+            insertbackground=COLOR_TEXT,
+        )
 
-# -----------------------------
-# Generate button (footer)
-# -----------------------------
-footer = tk.Frame(root, bg=COLOR_BG)
-footer.pack(fill="x", padx=24, pady=(0, 20))
 
-generate_btn = tk.Button(
-    footer, text="Generate PDF invoice", command=generate_invoice,
-    bg=COLOR_ACCENT, fg="#FFFFFF", font=FONT_BUTTON,
-    activebackground="#1E293B", activeforeground="#FFFFFF",
-    relief="flat", bd=0, padx=24, pady=12, cursor="hand2",
-)
-generate_btn.pack(side="right")
+    tk.Label(item_card, text="Description", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
+             font=(FONT_FAMILY, 8)).grid(row=1, column=0, sticky="w")
+    tk.Label(item_card, text="Qty", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
+             font=(FONT_FAMILY, 8)).grid(row=1, column=1, sticky="w", padx=(12, 0))
+    tk.Label(item_card, text="Unit price", bg=COLOR_SURFACE, fg=COLOR_TEXT_MUTED,
+             font=(FONT_FAMILY, 8)).grid(row=1, column=2, sticky="w", padx=(12, 0))
 
-root.mainloop()
+    description_entry = styled_entry(item_card, 38)
+    description_entry.grid(row=2, column=0, ipady=5, sticky="ew")
+
+    quantity_entry = styled_entry(item_card, 8)
+    quantity_entry.grid(row=2, column=1, ipady=5, padx=(12, 0))
+
+    price_entry = styled_entry(item_card, 12)
+    price_entry.grid(row=2, column=2, ipady=5, padx=(12, 0))
+
+
+    add_btn = rounded_button(item_card, "+ Add item", add_item, padx=16, pady=7)
+    add_btn.grid(row=2, column=3, padx=(12, 0))
+
+    item_card.grid_columnconfigure(0, weight=1)
+
+    # -----------------------------
+    # Items table card
+    # -----------------------------
+    table_card = card(content, fill="both", expand=True, pady=(0, 16))
+
+    table_toolbar = tk.Frame(table_card, bg=COLOR_SURFACE)
+    table_toolbar.pack(fill="x", pady=(0, 8))
+
+    delete_btn = rounded_button(
+        table_toolbar, "Delete selected", delete_selected_items,
+        padx=12, pady=5, font=FONT_LABEL,
+    )
+    delete_btn.pack(side="right")
+
+    columns = ("Description", "Qty", "Price", "Total")
+    tree = ttk.Treeview(table_card, columns=columns, show="headings", height=10)
+
+    for col in columns:
+        tree.heading(col, text=col)
+        anchor = "w" if col == "Description" else "center"
+        tree.column(col, anchor=anchor, width=140 if col == "Description" else 100)
+
+    tree.pack(fill="both", expand=True)
+    tree.bind("<Delete>", lambda e: delete_selected_items())
+
+    # -----------------------------
+    # Totals card
+    # -----------------------------
+    totals_card = card(content, fill="x")
+    totals_inner = tk.Frame(totals_card, bg=COLOR_SURFACE)
+    totals_inner.pack(anchor="e")
+
+    subtotal_var = tk.StringVar(value="$0.00")
+    tax_var = tk.StringVar(value="$0.00")
+    total_var = tk.StringVar(value="$0.00")
+
+
+    def totals_row(label_text, var, row, emphasize=False):
+        tk.Label(
+            totals_inner, text=label_text, bg=COLOR_SURFACE,
+            fg=COLOR_TEXT_MUTED if not emphasize else COLOR_TEXT,
+            font=FONT_TOTAL if emphasize else FONT_BASE,
+        ).grid(row=row, column=0, sticky="e", padx=(0, 24), pady=4)
+        tk.Label(
+            totals_inner, textvariable=var, bg=COLOR_SURFACE,
+            fg=COLOR_PRIMARY if emphasize else COLOR_TEXT,
+            font=FONT_TOTAL if emphasize else FONT_BASE,
+            width=10, anchor="e",
+        ).grid(row=row, column=1, sticky="e", pady=4)
+
+
+    totals_row("Subtotal", subtotal_var, 0)
+    totals_row("Tax", tax_var, 1)
+    tk.Frame(totals_inner, bg=COLOR_BORDER, height=1).grid(
+        row=2, column=0, columnspan=2, sticky="ew", pady=8
+    )
+    totals_row("Grand total", total_var, 3, emphasize=True)
+
+    # -----------------------------
+    # Generate button (footer)
+    # -----------------------------
+    footer = tk.Frame(root, bg=COLOR_BG)
+    footer.pack(fill="x", padx=24, pady=(0, 20))
+
+    generate_btn = rounded_button(footer, "Generate PDF invoice", generate_invoice, padx=24, pady=12)
+    generate_btn.pack(side="right")
+
+    history_btn = rounded_button(footer, "View history", open_history_window, padx=16, pady=12)
+    history_btn.pack(side="left")
+
+    root.mainloop()
