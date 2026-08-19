@@ -149,6 +149,13 @@ def parse_due_date(due_date_str, invoice_date):
     return True, due_date_str
 
 
+def invoice_has_time(record):
+    """False for legacy invoices recorded before time tracking was added —
+    their date field has no time portion."""
+    _, _, time_str = record["date"].partition(" ")
+    return bool(time_str)
+
+
 def invoice_display_status(status, due_date_str, today):
     """Derives Paid / Overdue / Unpaid — overdue is computed, never stored,
     so it stays correct as time passes rather than going stale."""
@@ -544,7 +551,10 @@ def generate_invoice():
 
 
 def open_history_window():
-    history = sorted(load_invoice_history(), key=lambda r: r["number"], reverse=True)
+    history = sorted(
+        (r for r in load_invoice_history() if invoice_has_time(r)),
+        key=lambda r: r["number"], reverse=True,
+    )
 
     win = tk.Toplevel(root)
     win.title("Invoice history")
@@ -575,7 +585,10 @@ def open_history_window():
 
     def refresh_invoices_tree():
         nonlocal history
-        history = sorted(load_invoice_history(), key=lambda r: r["number"], reverse=True)
+        history = sorted(
+            (r for r in load_invoice_history() if invoice_has_time(r)),
+            key=lambda r: r["number"], reverse=True,
+        )
 
         for item in history_tree.get_children():
             history_tree.delete(item)

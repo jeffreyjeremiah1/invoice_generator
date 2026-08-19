@@ -49,6 +49,14 @@ class InvoiceDisplayStatusTests(unittest.TestCase):
         self.assertEqual(status, "Unpaid")
 
 
+class InvoiceHasTimeTests(unittest.TestCase):
+    def test_legacy_date_only_record_has_no_time(self):
+        self.assertFalse(main.invoice_has_time({"date": "15/08/2026"}))
+
+    def test_record_with_time_is_detected(self):
+        self.assertTrue(main.invoice_has_time({"date": "15/08/2026 03:49"}))
+
+
 class CentsTests(unittest.TestCase):
     def test_rounds_half_up(self):
         self.assertEqual(main.cents(Decimal("1.005")), Decimal("1.01"))
