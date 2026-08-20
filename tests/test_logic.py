@@ -87,6 +87,83 @@ class ComputeTotalsTests(unittest.TestCase):
         self.assertEqual(total, Decimal("165.00"))
 
 
+class ParseDiscountTests(unittest.TestCase):
+    def test_blank_means_no_discount(self):
+        ok, value = main.parse_discount("  ")
+        self.assertTrue(ok)
+        self.assertEqual(value, Decimal("0"))
+
+    def test_valid_number(self):
+        ok, value = main.parse_discount("15")
+        self.assertTrue(ok)
+        self.assertEqual(value, Decimal("15"))
+
+    def test_negative_rejected(self):
+        ok, error = main.parse_discount("-5")
+        self.assertFalse(ok)
+        self.assertIn("negative", error)
+
+    def test_non_numeric_rejected(self):
+        ok, error = main.parse_discount("abc")
+        self.assertFalse(ok)
+        self.assertIn("number", error)
+
+
+class ComputeDiscountAmountTests(unittest.TestCase):
+    def test_percent_discount(self):
+        amount = main.compute_discount_amount(Decimal("200.00"), Decimal("10"), "%")
+        self.assertEqual(amount, Decimal("20.00"))
+
+    def test_fixed_discount(self):
+        amount = main.compute_discount_amount(Decimal("200.00"), Decimal("30"), "$")
+        self.assertEqual(amount, Decimal("30.00"))
+
+    def test_zero_discount(self):
+        amount = main.compute_discount_amount(Decimal("200.00"), Decimal("0"), "%")
+        self.assertEqual(amount, Decimal("0.00"))
+
+    def test_fixed_discount_clamped_to_subtotal(self):
+        amount = main.compute_discount_amount(Decimal("50.00"), Decimal("500"), "$")
+        self.assertEqual(amount, Decimal("50.00"))
+
+    def test_percent_over_100_clamped_to_subtotal(self):
+        amount = main.compute_discount_amount(Decimal("50.00"), Decimal("150"), "%")
+        self.assertEqual(amount, Decimal("50.00"))
+
+
+class ComputeTotalsWithDiscountTests(unittest.TestCase):
+    def test_no_discount_matches_compute_totals(self):
+        items = [["A", Decimal("1"), Decimal("100.00"), Decimal("100.00")]]
+        subtotal, discount_amount, discounted_subtotal, tax, total = main.compute_totals_with_discount(
+            items, Decimal("0.10"), Decimal("0"), "%"
+        )
+        self.assertEqual(subtotal, Decimal("100.00"))
+        self.assertEqual(discount_amount, Decimal("0.00"))
+        self.assertEqual(discounted_subtotal, Decimal("100.00"))
+        self.assertEqual(tax, Decimal("10.00"))
+        self.assertEqual(total, Decimal("110.00"))
+
+    def test_percent_discount_applied_before_tax(self):
+        items = [["A", Decimal("1"), Decimal("200.00"), Decimal("200.00")]]
+        subtotal, discount_amount, discounted_subtotal, tax, total = main.compute_totals_with_discount(
+            items, Decimal("0.10"), Decimal("10"), "%"
+        )
+        self.assertEqual(subtotal, Decimal("200.00"))
+        self.assertEqual(discount_amount, Decimal("20.00"))
+        self.assertEqual(discounted_subtotal, Decimal("180.00"))
+        self.assertEqual(tax, Decimal("18.00"))
+        self.assertEqual(total, Decimal("198.00"))
+
+    def test_fixed_discount_applied_before_tax(self):
+        items = [["A", Decimal("1"), Decimal("200.00"), Decimal("200.00")]]
+        subtotal, discount_amount, discounted_subtotal, tax, total = main.compute_totals_with_discount(
+            items, Decimal("0.10"), Decimal("50"), "$"
+        )
+        self.assertEqual(discounted_subtotal, Decimal("150.00"))
+        self.assertEqual(tax, Decimal("15.00"))
+        self.assertEqual(total, Decimal("165.00"))
+
+
 class ValidateLineItemTests(unittest.TestCase):
     def test_valid_input(self):
         ok, result = main.validate_line_item("  Widget  ", "3", "9.99")
@@ -127,21 +204,29 @@ class InvoiceNumberingTests(unittest.TestCase):
 
 
 class InvoiceHistoryPersistenceTests(unittest.TestCase):
+    """Covers main.py's load_invoice_history/save_invoice_history wrappers,
+    which just delegate to db.py — see tests/test_db.py for the storage
+    layer itself."""
+
     def setUp(self):
         self._tmp_dir = TemporaryDirectory()
-        self._original_path = main.INVOICES_PATH
-        main.INVOICES_PATH = Path(self._tmp_dir.name) / "invoices.json"
+        self._original_db_path = main.db.DB_PATH
+        main.db.DB_PATH = Path(self._tmp_dir.name) / "invoices.db"
 
     def tearDown(self):
-        main.INVOICES_PATH = self._original_path
+        main.db.DB_PATH = self._original_db_path
         self._tmp_dir.cleanup()
 
-    def test_missing_file_returns_empty_list(self):
+    def test_missing_db_returns_empty_list(self):
         self.assertEqual(main.load_invoice_history(), [])
 
     def test_save_then_load_round_trips(self):
-        history = [{"number": 1000, "customer": "Acme", "date": "01/01/2026",
-                    "subtotal": "10.00", "tax": "1.00", "total": "11.00", "filename": "x.pdf"}]
+        history = [{
+            "number": 1000, "customer": "Acme", "date": "01/01/2026",
+            "due_date": "31/01/2026", "status": "unpaid",
+            "subtotal": "10.00", "discount_amount": "0", "tax": "1.00",
+            "total": "11.00", "filename": "x.pdf",
+        }]
         main.save_invoice_history(history)
         self.assertEqual(main.load_invoice_history(), history)
 

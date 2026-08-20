@@ -24,3 +24,7 @@ python main.py
 source venv/bin/activate
 python -m unittest discover -s tests
 ```
+
+## Data
+
+Invoice history is stored in `invoices.db` (SQLite), created automatically on first run. If you have an older `invoices.json` from before this, run `python migrate_json_to_db.py` once to import it — safe to re-run, and the JSON file is left untouched.

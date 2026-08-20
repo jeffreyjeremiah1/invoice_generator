@@ -11,6 +11,11 @@ from pathlib import Path
 import json
 import csv
 import platform
+import subprocess
+import shutil
+import os
+
+import db
 
 # -----------------------------
 # Color palette / design tokens
@@ -69,7 +74,6 @@ PAYMENT_ACCOUNT_NUMBER = config["payment_account_number"]
 PAYMENT_BANK_DETAILS = config["payment_bank_details"]
 
 LOGO_PATH = Path(__file__).with_name("logo.png")
-INVOICES_PATH = Path(__file__).with_name("invoices.json")
 
 
 def cents(value):
@@ -85,6 +89,48 @@ def compute_totals(line_items, tax_rate):
     tax = cents(subtotal * tax_rate)
     total = subtotal + tax
     return subtotal, tax, total
+
+
+def parse_discount(discount_str):
+    """Returns (True, Decimal) or (False, error_message). Blank means no discount."""
+    discount_str = discount_str.strip()
+
+    if not discount_str:
+        return True, Decimal("0")
+
+    try:
+        value = Decimal(discount_str)
+    except InvalidOperation:
+        return False, "Discount must be a number."
+
+    if value < 0:
+        return False, "Discount cannot be negative."
+
+    return True, value
+
+
+def compute_discount_amount(subtotal, discount_value, discount_type):
+    """discount_type is '%' (percent of subtotal) or '$' (flat amount).
+    Never discounts more than the subtotal itself."""
+    if discount_value <= 0 or subtotal <= 0:
+        return Decimal("0.00")
+
+    if discount_type == "%":
+        amount = subtotal * (discount_value / Decimal("100"))
+    else:
+        amount = discount_value
+
+    return cents(min(amount, subtotal))
+
+
+def compute_totals_with_discount(line_items, tax_rate, discount_value, discount_type):
+    """Discount is applied to the subtotal before tax — the standard order."""
+    subtotal = sum((item[3] for item in line_items), Decimal("0"))
+    discount_amount = compute_discount_amount(subtotal, discount_value, discount_type)
+    discounted_subtotal = subtotal - discount_amount
+    tax = cents(discounted_subtotal * tax_rate)
+    total = discounted_subtotal + tax
+    return subtotal, discount_amount, discounted_subtotal, tax, total
 
 
 def validate_line_item(description, qty_str, price_str):
@@ -110,15 +156,11 @@ def validate_line_item(description, qty_str, price_str):
 
 
 def load_invoice_history():
-    if not INVOICES_PATH.exists():
-        return []
-    with open(INVOICES_PATH) as f:
-        return json.load(f)
+    return db.load_invoice_history()
 
 
 def save_invoice_history(history):
-    with open(INVOICES_PATH, "w") as f:
-        json.dump(history, f, indent=2)
+    db.save_invoice_history(history)
 
 
 def next_invoice_number(history):
@@ -262,11 +304,45 @@ def delete_selected_items():
     update_total()
 
 
+def edit_selected_item(event=None):
+    selected = tree.selection()
+
+    if not selected:
+        return
+
+    if len(selected) > 1:
+        messagebox.showwarning("Warning", "Select only one item to edit.")
+        return
+
+    iid = selected[0]
+    description, qty, price, _ = items[tree.index(iid)]
+
+    description_entry.delete(0, tk.END)
+    description_entry.insert(0, description)
+    quantity_entry.delete(0, tk.END)
+    quantity_entry.insert(0, str(qty))
+    price_entry.delete(0, tk.END)
+    price_entry.insert(0, str(price))
+
+    del items[tree.index(iid)]
+    tree.delete(iid)
+
+    update_total()
+    description_entry.focus_set()
+
+
 def update_total():
 
-    subtotal, tax, total = compute_totals(items, TAX_RATE)
+    ok, discount_value = parse_discount(discount_entry.get())
+    if not ok:
+        discount_value = Decimal("0")
+
+    subtotal, discount_amount, discounted_subtotal, tax, total = compute_totals_with_discount(
+        items, TAX_RATE, discount_value, discount_unit_var.get()
+    )
 
     subtotal_var.set(f"${subtotal:.2f}")
+    discount_var.set(f"-${discount_amount:.2f}")
     tax_var.set(f"${tax:.2f}")
     total_var.set(f"${total:.2f}")
 
@@ -290,6 +366,12 @@ def generate_invoice():
         messagebox.showerror("Error", due_date_result)
         return
     due_date = due_date_result
+
+    ok, discount_value = parse_discount(discount_entry.get())
+    if not ok:
+        messagebox.showerror("Error", discount_value)
+        return
+    discount_type = discount_unit_var.get()
 
     history = load_invoice_history()
     invoice_number = next_invoice_number(history)
@@ -432,7 +514,9 @@ def generate_invoice():
     y -= row_height
 
     pdf.setFont("Helvetica", 9)
-    subtotal, tax, total = compute_totals(items, TAX_RATE)
+    subtotal, discount_amount, discounted_subtotal, tax, total = compute_totals_with_discount(
+        items, TAX_RATE, discount_value, discount_type
+    )
 
     for i, item in enumerate(items):
         if y - row_height < content_bottom:
@@ -453,8 +537,9 @@ def generate_invoice():
 
     y -= 14
 
-    # Payment info + totals need ~90pt; push to a fresh page if it won't fit.
-    if y - 90 < content_bottom:
+    # Payment info + totals need up to ~110pt (with a discount line); push to
+    # a fresh page if it won't fit.
+    if y - 110 < content_bottom:
         y = new_page(with_table_header=False)
 
     section_top = y
@@ -494,6 +579,14 @@ def generate_invoice():
     pdf.setFillColor(text)
     pdf.drawRightString(totals_x_value, ty, f"${subtotal:.2f}")
 
+    if discount_amount > 0:
+        ty -= 18
+        label = f"Discount ({discount_value:g}%)" if discount_type == "%" else "Discount"
+        pdf.setFillColor(muted)
+        pdf.drawString(totals_x_label, ty, label)
+        pdf.setFillColor(text)
+        pdf.drawRightString(totals_x_value, ty, f"-${discount_amount:.2f}")
+
     ty -= 18
     pdf.setFillColor(muted)
     pdf.drawString(totals_x_label, ty, f"Tax ({TAX_RATE * 100:.0f}%)")
@@ -531,18 +624,18 @@ def generate_invoice():
 
     pdf.save()
 
-    history.append({
+    db.add_invoice({
         "number": invoice_number,
         "customer": customer,
         "date": now.strftime("%d/%m/%Y %H:%M"),
         "due_date": due_date,
         "status": "unpaid",
         "subtotal": str(subtotal),
+        "discount_amount": str(discount_amount),
         "tax": str(tax),
         "total": str(total),
         "filename": filename,
     })
-    save_invoice_history(history)
 
     messagebox.showinfo(
         "Success",
@@ -638,9 +731,9 @@ def open_history_window():
             record = by_number.get(iid)
             if record is None:
                 continue
-            record["status"] = "unpaid" if record.get("status", "unpaid") == "paid" else "paid"
+            new_status = "unpaid" if record.get("status", "unpaid") == "paid" else "paid"
+            db.update_invoice_status(record["number"], new_status)
 
-        save_invoice_history(current_history)
         refresh_invoices_tree()
         refresh_report_tree()
 
@@ -676,14 +769,66 @@ def open_history_window():
 
         messagebox.showinfo("Success", f"Invoice history saved as\n{csv_path}")
 
+    def open_invoice_pdf():
+        selected = history_tree.selection()
+        if not selected:
+            messagebox.showwarning("Warning", "Select an invoice to open.")
+            return
+        if len(selected) > 1:
+            messagebox.showwarning("Warning", "Select only one invoice to open.")
+            return
+
+        record = next((r for r in history if str(r["number"]) == selected[0]), None)
+        if record is None:
+            return
+
+        pdf_path = Path(record["filename"])
+        if not pdf_path.exists():
+            messagebox.showerror("Error", f"PDF file not found:\n{pdf_path}")
+            return
+
+        try:
+            system = platform.system()
+            if system == "Darwin":
+                subprocess.run(["open", str(pdf_path)], check=True)
+            elif system == "Windows":
+                os.startfile(str(pdf_path))
+            else:
+                subprocess.run(["xdg-open", str(pdf_path)], check=True)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open PDF:\n{e}")
+
+    def backup_database():
+        if not db.DB_PATH.exists():
+            messagebox.showwarning("Warning", "No invoice database to back up yet.")
+            return
+
+        dest = filedialog.asksaveasfilename(
+            defaultextension=".db",
+            initialfile=f"invoices_backup_{datetime.now().strftime('%Y%m%d')}.db",
+            filetypes=[("SQLite database", "*.db")],
+        )
+
+        if not dest:
+            return
+
+        shutil.copy2(db.DB_PATH, dest)
+        messagebox.showinfo("Success", f"Database backed up to\n{dest}")
+
     invoices_toolbar = tk.Frame(invoices_tab, bg=COLOR_BG)
     invoices_toolbar.pack(fill="x", pady=(0, 8))
 
     toggle_paid_btn = rounded_button(invoices_toolbar, "Toggle paid status", toggle_paid_status, padx=16, pady=8)
     toggle_paid_btn.pack(side="left")
 
+    open_pdf_btn = rounded_button(invoices_toolbar, "Open PDF", open_invoice_pdf, padx=16, pady=8)
+    open_pdf_btn.pack(side="left", padx=(8, 0))
+
     invoices_download_btn = rounded_button(invoices_toolbar, "Download CSV", download_invoices, padx=16, pady=8)
     invoices_download_btn.pack(side="left", padx=(8, 0))
+
+    backup_btn = rounded_button(invoices_toolbar, "Backup database", backup_database, padx=16, pady=8)
+    backup_btn.pack(side="left", padx=(8, 0))
 
     # -----------------------------
     # Weekly report tab
@@ -1014,6 +1159,12 @@ if __name__ == "__main__":
     )
     delete_btn.pack(side="right")
 
+    edit_btn = rounded_button(
+        table_toolbar, "Edit selected", edit_selected_item,
+        padx=12, pady=5, font=FONT_LABEL,
+    )
+    edit_btn.pack(side="right", padx=(0, 8))
+
     columns = ("Description", "Qty", "Price", "Total")
     tree = ttk.Treeview(table_card, columns=columns, show="headings", height=10)
 
@@ -1024,6 +1175,7 @@ if __name__ == "__main__":
 
     tree.pack(fill="both", expand=True)
     tree.bind("<Delete>", lambda e: delete_selected_items())
+    tree.bind("<Double-1>", edit_selected_item)
 
     # -----------------------------
     # Totals card
@@ -1033,6 +1185,7 @@ if __name__ == "__main__":
     totals_inner.pack(anchor="e")
 
     subtotal_var = tk.StringVar(value="$0.00")
+    discount_var = tk.StringVar(value="-$0.00")
     tax_var = tk.StringVar(value="$0.00")
     total_var = tk.StringVar(value="$0.00")
 
@@ -1052,11 +1205,42 @@ if __name__ == "__main__":
 
 
     totals_row("Subtotal", subtotal_var, 0)
-    totals_row("Tax", tax_var, 1)
-    tk.Frame(totals_inner, bg=COLOR_BORDER, height=1).grid(
-        row=2, column=0, columnspan=2, sticky="ew", pady=8
+
+    tk.Label(
+        totals_inner, text="Discount", bg=COLOR_SURFACE,
+        fg=COLOR_TEXT_MUTED, font=FONT_BASE,
+    ).grid(row=1, column=0, sticky="e", padx=(0, 24), pady=4)
+
+    discount_input_frame = tk.Frame(totals_inner, bg=COLOR_SURFACE)
+    discount_input_frame.grid(row=1, column=1, sticky="e", pady=4)
+
+    discount_entry = tk.Entry(
+        discount_input_frame, width=6, font=FONT_BASE, relief="flat",
+        bg="#F8FAFC", fg=COLOR_TEXT, highlightthickness=1,
+        highlightbackground=COLOR_BORDER, highlightcolor=COLOR_PRIMARY,
+        insertbackground=COLOR_TEXT,
     )
-    totals_row("Grand total", total_var, 3, emphasize=True)
+    discount_entry.pack(side="left", ipady=3)
+    discount_entry.bind("<KeyRelease>", lambda e: update_total())
+
+    discount_unit_var = tk.StringVar(value="%")
+    discount_unit = ttk.Combobox(
+        discount_input_frame, textvariable=discount_unit_var,
+        values=["%", "$"], width=2, state="readonly", font=FONT_BASE,
+    )
+    discount_unit.pack(side="left", padx=(4, 8))
+    discount_unit.bind("<<ComboboxSelected>>", lambda e: update_total())
+
+    tk.Label(
+        discount_input_frame, textvariable=discount_var, bg=COLOR_SURFACE,
+        fg=COLOR_TEXT_MUTED, font=FONT_BASE, width=8, anchor="e",
+    ).pack(side="left")
+
+    totals_row("Tax", tax_var, 2)
+    tk.Frame(totals_inner, bg=COLOR_BORDER, height=1).grid(
+        row=3, column=0, columnspan=2, sticky="ew", pady=8
+    )
+    totals_row("Grand total", total_var, 4, emphasize=True)
 
     # -----------------------------
     # Generate button (footer)

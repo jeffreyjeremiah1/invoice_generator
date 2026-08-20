@@ -3,4 +3,5 @@ __pycache__/
 *.pyc
 Invoice_*.pdf
 invoices.json
+invoices.db
 .idea/
